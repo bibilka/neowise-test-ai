@@ -1,8 +1,11 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { classify } from "./mock-ai.mjs";
 
 const html = await readFile(new URL("./index.html", import.meta.url));
+const topics = new Set(["delivery", "pricing", "other"]);
+const manualReview = { status: "manual_review", topic: null, draft: null };
 
 function json(response, status, body) {
   response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
@@ -10,14 +13,49 @@ function json(response, status, body) {
 }
 
 async function handleTriage(request, response) {
-  const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
-  const { text } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  const result = JSON.parse(await classify(text));
-  return json(response, 200, { status: "ready", ...result });
+  let input;
+
+  try {
+    const chunks = [];
+    for await (const chunk of request) {
+      chunks.push(chunk);
+    }
+    input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    return json(response, 400, { status: "invalid_input" });
+  }
+
+  if (!input || typeof input.text !== "string" || !input.text.trim()) {
+    return json(response, 400, { status: "invalid_input" });
+  }
+
+  const controller = new AbortController();
+  let timer;
+
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error("AI timeout"));
+        controller.abort();
+      }, 300);
+    });
+
+    const raw = await Promise.race([classify(input.text.trim(), { signal: controller.signal }), timeout]);
+    const result = JSON.parse(raw);
+
+    if (!result || !topics.has(result.topic) || typeof result.draft !== "string" || !result.draft.trim()) {
+      return json(response, 200, manualReview);
+    }
+
+    return json(response, 200, { status: "ready", topic: result.topic, draft: result.draft.trim() });
+  } catch {
+    return json(response, 200, manualReview);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-createServer(async (request, response) => {
+export const server = createServer(async (request, response) => {
   if (request.method === "GET" && request.url === "/") {
     response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     response.end(html);
@@ -31,4 +69,8 @@ createServer(async (request, response) => {
   } catch {
     json(response, 500, { status: "server_error" });
   }
-}).listen(Number(process.env.PORT || 3000), "127.0.0.1");
+});
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  server.listen(Number(process.env.PORT || 3000), "0.0.0.0");
+}
